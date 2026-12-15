@@ -1,0 +1,105 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{hyperref}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\T}{^{\top}}
+\title{Gaussian process models of gene regulation:\\ derivations behind the code}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Part A: belief propagation for a hidden regulator (\texttt{gpreg/star.py})}
+
+\subsection*{A.1 Model}
+A regulator with activity $h(t)$ drives $K$ genes. Gene $i$, measured from its resting level, obeys
+\[
+\frac{dx_i}{dt} = S_i\,h(t) - D_i\,x_i(t)
+\qquad\Longrightarrow\qquad
+x_i(t) = S_i\int_0^t e^{-D_i(t-u)}\,h(u)\,du ,
+\]
+with sensitivity $S_i$ and decay rate $D_i$. We observe $y_i(t_n) = x_i(t_n)+\varepsilon$, $\varepsilon\sim\N(0,\sigma^2)$, and never observe $h$.
+
+Give $h$ a Gaussian process prior with mean zero and covariance $k_h(t,t') = \exp\{-(t-t')^2/l^2\}$. Each $x_i$ is a linear function of $h$, so the genes are Gaussian processes too:
+\begin{align*}
+\operatorname{cov}\big(x_i(t),h(t')\big) &= S_i\int_0^t e^{-D_i(t-u)}k_h(u,t')\,du,\\
+\operatorname{cov}\big(x_j(t),x_k(t')\big) &= S_jS_k\int_0^t\!\!\int_0^{t'} e^{-D_j(t-u)-D_k(t'-u')}k_h(u,u')\,du'\,du .
+\end{align*}
+Both have closed forms (Lawrence, Sanguinetti and Rattray, 2007). With $g_k = D_k l/2$,
+\begin{align*}
+\operatorname{cov}\big(x_i(t),h(t')\big) &= \tfrac{\sqrt{\pi}\,l\,S_i}{2}\; e^{g_i^2 - D_i(t-t')}\Big[\operatorname{erf}\big(\tfrac{t-t'}{l}-g_i\big)+\operatorname{erf}\big(\tfrac{t'}{l}+g_i\big)\Big],\\
+\operatorname{cov}\big(x_j(t),x_k(t')\big) &= \tfrac{\sqrt{\pi}\,l\,S_jS_k}{2}\,\big[H_{kj}(t',t)+H_{jk}(t,t')\big],\\
+H_{kj}(t',t) &= \frac{e^{g_k^2}}{D_j+D_k}\Big\{e^{-D_k(t'-t)}\Big[\operatorname{erf}\big(\tfrac{t'-t}{l}-g_k\big)+\operatorname{erf}\big(\tfrac{t}{l}+g_k\big)\Big]\\
+ &\qquad\qquad\quad - e^{-(D_kt'+D_jt)}\Big[\operatorname{erf}\big(\tfrac{t'}{l}-g_k\big)+\operatorname{erf}(g_k)\Big]\Big\}.
+\end{align*}
+The tests compare both with numerical integration of the definitions. In the code each bracket is written as a difference of complementary error functions and evaluated through $\operatorname{erfcx}(z)=e^{z^2}\operatorname{erfc}(z)$, because $e^{g^2}$ overflows for fast decay while the bracket underflows.
+
+\subsection*{A.2 Exact posterior}
+Stack all $KT$ observations in $y$. Let $K_y$ be their covariance (the blocks $\operatorname{cov}(x_j,x_k)$ plus $\sigma^2I$) and $k_{yh}$ their covariance with $h$ on a time grid. Conditioning a joint Gaussian gives
+\[
+h(\text{grid})\mid y \sim \N\!\big(k_{yh}\T K_y^{-1}y,\;\; K_h - k_{yh}\T K_y^{-1}k_{yh}\big).
+\]
+The solve has size $KT$, so the cost is $O(K^3T^3)$.
+
+\subsection*{A.3 Belief propagation}
+The graph is a star: $h$ is the parent of every gene. Represent $h$ by its grid values $u$, with prior $u\sim\N(0,K_h)$. For gene $i$, let $k_{ih}$ be the covariance of $x_i$ with $u$ and $K_{ii}$ its covariance with itself. Then
+\[
+y_i \mid u \sim \N\!\big(L_i u,\; R_i\big),\qquad L_i = k_{ih}K_h^{-1},\qquad R_i = K_{ii} - L_ik_{hi} + \sigma^2 I .
+\]
+$L_i$ maps the grid values of $h$ to the expected expression of gene $i$. $R_i$ is the noise plus the part of $x_i$ that the grid cannot explain.
+
+\textbf{The one approximation.} Given the whole function $h$, the genes are independent. We assume they are also independent given only $u$: $p(y\mid u)=\prod_i\N(y_i\mid L_iu,R_i)$. This becomes exact as the grid gets finer. In the sparse Gaussian process literature it is the PITC approximation with one block per gene.
+
+\textbf{Messages.} As a function of $u$, the likelihood of gene $i$ is the message it sends to $h$:
+\[
+\lambda_i(u) \propto \exp\!\big\{-\tfrac12 u\T P_i u + u\T s_i\big\},\qquad P_i = L_i\T R_i^{-1}L_i,\qquad s_i = L_i\T R_i^{-1}y_i .
+\]
+Each message needs only the data of its own gene and costs $O(T^3)$. Multiplying the messages into the prior gives
+\[
+u\mid y \sim \N(\mu,\Sigma),\qquad \Sigma = \Big(K_h^{-1} + \sum_i P_i\Big)^{-1},\qquad \mu = \Sigma\sum_i s_i ,
+\]
+at a total cost of $O(KT^3)$. $K_h$ is close to singular on a fine grid, so the code computes $\Sigma = K_h\big(K_h + K_hPK_h\big)^{-1}K_h$ with $P=\sum_iP_i$, which avoids $K_h^{-1}$.
+
+\section*{Part B: the feedback loop (\texttt{gpreg/loop.py})}
+
+\subsection*{B.1 Model}
+p53 ($h$) switches on the Mdm2 gene (mRNA $y$), and Mdm2 protein ($m$) destroys p53. With a random drive $u(t)$,
+\[
+\frac{dh}{dt} = u - \gamma\,h - k\,m,\qquad \frac{dy}{dt} = h - D\,y,\qquad \frac{dm}{dt} = \delta\,(y-m).
+\]
+$\gamma$ is the decay rate of p53 without Mdm2, $k$ the strength of the feedback, $D$ and $\delta$ the turnover rates of Mdm2 mRNA and protein. The hidden states are scaled so that $k$ alone carries the strength of the loop. $u$ has the prior that Part A put on $h$. Only $h$ is observed. Setting $k=0$ removes the loop.
+
+\subsection*{B.2 Covariance}
+Write $z=(h,y,m)$, so $dz/dt = Az + e_1u$ with $e_1=(1,0,0)$. Let $\phi(\tau)$ be the first component of $e^{A\tau}e_1$: the response of $h$ to a unit impulse in $u$, $\tau$ hours later. With feedback $A$ has complex eigenvalues and $\phi$ oscillates. If the system has run for a long time,
+\[
+h(t)=\int_0^\infty\phi(a)\,u(t-a)\,da ,
+\]
+and the covariance of $h$ depends only on the time lag:
+\[
+C(\tau) = \int_0^\infty\!\!\int_0^\infty \phi(a)\,\phi(b)\,k_u(\tau - a + b)\,da\,db = \int_{-\infty}^{\infty} r(v)\,k_u(\tau - v)\,dv,\qquad r(v) = \int_0^\infty \phi(a)\,\phi(a+v)\,da .
+\]
+So $C$ is the autocorrelation $r$ of the impulse response, convolved with the covariance of the drive. The code computes $\phi$ on a grid of 0.05 hours by repeated multiplication with $e^{0.05A}$, keeps 60 hours of it, and rejects parameter values for which it has not died out by then. $C$ is rescaled so that $C(0)=a^2$.
+
+\subsection*{B.3 Model of a trace, and forecasting}
+Let $r_c(t)$ be the log p53 level of cell $c$ minus the average trajectory of the training cells. Its covariance is
+\[
+\operatorname{cov}\big(r_c(t),r_c(t')\big) = \tau^2 + C(t-t') + a_s^2\exp\{-(t-t')^2/l_s^2\} + \sigma^2\,[t=t'],
+\]
+a constant offset for the cell, the signal, a slowly varying drift term and white noise ($[t=t']$ is 1 when the times are equal and 0 otherwise). The rival models replace $C$ by a squared exponential, by a squared exponential times a periodic kernel, or by the $k=0$ case. Parameters are shared by all cells and fitted by maximum likelihood.
+
+To forecast, split a trace into its observed early part $r_E$ and its later part $r_L$, and partition the covariance matrix in the same way:
+\[
+r_L \mid r_E \sim \N\!\big(\Sigma_{LE}\Sigma_{EE}^{-1}r_E,\;\; \Sigma_{LL}-\Sigma_{LE}\Sigma_{EE}^{-1}\Sigma_{EL}\big).
+\]
+The score is the log density of the true $r_L$ under this distribution, divided by the number of time points in $r_L$. It rewards the shape of the uncertainty as well as the point forecast.
+
+A fitted loop oscillates when $A$ has a complex pair of eigenvalues $-\alpha\pm i\omega$. The period is $2\pi/\omega$.
+
+\end{document}

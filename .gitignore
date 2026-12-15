@@ -1,0 +1,6 @@
+data/p53_single_cell/
+__pycache__/
+.pytest_cache/
+*.aux
+*.log
+*.out
